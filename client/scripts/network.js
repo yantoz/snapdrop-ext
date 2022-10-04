@@ -26,12 +26,6 @@ class ServerConnection {
     _onMessage(msg) {
         msg = JSON.parse(msg);
         if (msg.type == 'relay') {
-            /*
-            if (msg.binary)
-                console.log('WS: Binary');
-            else
-                console.log('WS:', msg);
-            */
         }
         else {
             console.log('WS:', msg);
@@ -56,15 +50,7 @@ class ServerConnection {
                 Events.fire('display-name', msg);
                 break;
             case 'relay':
-                if (msg.binary) {
-                    msg.message = (new Uint16Array([].map.call(msg.message, function(c) {
-                        return c.charCodeAt(0)
-                    }))).buffer.slice(0, msg.size);
-                    //console.log("Received binary: " + msg.message.byteLength);
-                }
-                else {
-                    //console.log("Received relayed message: " + JSON.stringify(msg));
-                }
+                //console.log("Received relayed message: " + JSON.stringify(msg.type));
                 if (!this._peers.peers[msg.sender]) {
                     this._peers.peers[msg.sender] = new $WSPeer(this, msg.sender);
                 }
@@ -122,6 +108,7 @@ class Peer {
         this._peerId = peerId;
         this._filesQueue = [];
         this._busy = false;
+        this._chunkTimeout = null;
     }
 
     sendJSON(message) {
@@ -143,9 +130,22 @@ class Peer {
         this._sendFile(file);
     }
 
-    _sendFileChunk(chunk) {
+    _sendFileChunk(chunk, chunkIndex) {
+        clearTimeout(this._chunkTimeout);
         //console.log("Sending file chunk, " + chunk.byteLength + " bytes: " + chunk);
-        this._send(chunk);
+        const size = chunk.byteLength;
+        const bytes = new Uint8Array(size + (size % 2));
+         bytes.set(new Uint8Array(chunk));
+        var msg = {
+            type: 'chunk',
+            id: chunkIndex,
+            size: size,
+            payload: String.fromCharCode.apply("", new Uint16Array(bytes.buffer)),
+        }
+        this._chunkTimeout = setTimeout(() => {
+            if (this._chunker) this._chunker.retryChunk();
+        }, 5000);
+        this._send(JSON.stringify(msg));
     }
 
     _sendFile(file) {
@@ -156,7 +156,7 @@ class Peer {
             size: file.size
         });
         this._chunker = new FileChunker(file,
-            chunk => this._sendFileChunk(chunk),
+            (chunk, chunkIndex) => this._sendFileChunk(chunk, chunkIndex),
             offset => this._onPartitionEnd(offset));
         this._chunker.nextPartition();
     }
@@ -169,6 +169,11 @@ class Peer {
         this.sendJSON({ type: 'partition-received', offset: offset });
     }
 
+    _sendNextChunk() {
+        if (!this._chunker || this._chunker.isFileEnd()) return;
+        this._chunker.nextChunk();
+    }
+
     _sendNextPartition() {
         if (!this._chunker || this._chunker.isFileEnd()) return;
         this._chunker.nextPartition();
@@ -179,18 +184,25 @@ class Peer {
     }
 
     _onMessage(message) {
-        if (typeof message !== 'string') {
-            this._onChunkReceived(message);
-            return;
-        }
         message = JSON.parse(message);
-        console.log('RTC:', message);
+        console.log('RTC:', message.type);
         switch (message.type) {
             case 'header':
                 this._onFileHeader(message);
                 break;
+            case 'chunk':
+                var payload = (new Uint16Array([].map.call(message.payload, function(c) {
+                    return c.charCodeAt(0)
+                }))).buffer.slice(0, message.size);
+                //console.log("Received binary: " + payload.byteLength);
+                this._onChunkReceived(message, payload);
+                break;
             case 'partition':
                 this._onReceivedPartitionEnd(message);
+                break;
+            case 'chunk-received':
+                clearTimeout(this._chunkTimeout);
+                this._sendNextChunk();
                 break;
             case 'partition-received':
                 this._sendNextPartition();
@@ -208,6 +220,7 @@ class Peer {
     }
 
     _onFileHeader(header) {
+        this._lastIndex = -1;
         this._lastProgress = 0;
         this._digester = new FileDigester({
             name: header.name,
@@ -216,12 +229,18 @@ class Peer {
         }, file => this._onFileReceived(file));
     }
 
-    _onChunkReceived(chunk) {
-        if(!chunk.byteLength) return;
-        
-        this._digester.unchunk(chunk);
+    _onChunkReceived(message, chunk) {
+
+        if (message.id > this._lastIndex) {
+            if (chunk.byteLength) this._digester.unchunk(chunk);
+            this._lastIndex = message.id;
+        }
+
         const progress = this._digester.progress;
         this._onDownloadProgress(progress);
+
+        // acknowledge chunk received
+        this.sendJSON({ type: 'chunk-received' });
 
         // occasionally notify sender about our progress 
         if (progress - this._lastProgress < 0.01) return;
@@ -473,20 +492,9 @@ class WSPeerExt extends Peer {
         var msg = {
             to: this._peerId,
             type: 'relay',
+            message: payload,
         };
-
-        if (payload instanceof ArrayBuffer) {
-            msg.size = payload.byteLength;
-            const bytes = new Uint8Array(msg.size + (msg.size % 2));
-            bytes.set(new Uint8Array(payload));
-            msg.message = String.fromCharCode.apply("", new Uint16Array(bytes.buffer));
-            msg.binary = true;
-        }
-        else {
-            msg.binary = false;
-            msg.message = payload;
-            //console.log("Relay message: " + JSON.stringify(msg));
-        }
+        //console.log("Relay message: " + JSON.stringify(msg));
         this._server.send(msg);
     }
 
@@ -500,12 +508,27 @@ class FileChunker {
         this._chunkSize = 64000; // 64 KB
         this._maxPartitionSize = 1e6; // 1 MB
         this._offset = 0;
+        this._lastChunk = null;
+        this._chunkIndex = 0;
         this._partitionSize = 0;
         this._file = file;
         this._onChunk = onChunk;
         this._onPartitionEnd = onPartitionEnd;
         this._reader = new FileReader();
         this._reader.addEventListener('load', e => this._onChunkRead(e.target.result));
+    }
+
+    nextChunk() {
+        this._chunkIndex++;
+        if (this._isPartitionEnd() || this.isFileEnd()) {
+            this._onPartitionEnd(this._offset);
+            return;
+        }
+        this._readChunk();
+    }
+
+    retryChunk() {
+        this._onChunk(this._lastChunk, this._chunkIndex);
     }
 
     nextPartition() {
@@ -521,12 +544,8 @@ class FileChunker {
     _onChunkRead(chunk) {
         this._offset += chunk.byteLength;
         this._partitionSize += chunk.byteLength;
-        this._onChunk(chunk);
-        if (this._isPartitionEnd() || this.isFileEnd()) {
-            this._onPartitionEnd(this._offset);
-            return;
-        }
-        this._readChunk();
+        this._lastChunk = chunk;
+        this._onChunk(chunk, this._chunkIndex);
     }
 
     repeatPartition() {

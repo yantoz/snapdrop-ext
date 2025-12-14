@@ -718,7 +718,8 @@ x-dialog x-paper {
 }
 /* Image Preview */
 #img-preview{
-    max-height: 50vh;
+    max-width: min(90vw, 320px);
+    max-height: min(90vh, 240px);
     margin: auto;
     display: block;
 }

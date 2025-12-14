@@ -1,5 +1,7 @@
+RTCPeerConnection = (window.RTCPeerConnection || window.mozRTCPeerConnection || window.webkitRTCPeerConnection);
+
 window.URL = window.URL || window.webkitURL;
-window.isRtcSupported = !!(window.RTCPeerConnection || window.mozRTCPeerConnection || window.webkitRTCPeerConnection);
+window.isRtcSupported = !!RTCPeerConnection;
 window.isWSRelayEverything = false;
 
 class ServerConnection {
@@ -52,7 +54,7 @@ class ServerConnection {
             case 'relay':
                 //console.log("Received relayed message: " + JSON.stringify(msg.type));
                 if (!this._peers.peers[msg.sender]) {
-                    this._peers.peers[msg.sender] = new $WSPeer(this, msg.sender);
+                    this._peers.peers[msg.sender] = new Peer(this, msg.sender);
                 }
                 this._peers.peers[msg.sender]._onMessage(msg.message);
                 break;
@@ -69,7 +71,7 @@ class ServerConnection {
     _endpoint() {
         // hack to detect if deployment or development environment
         const protocol = location.protocol.startsWith('https') ? 'wss' : 'ws';
-        const webrtc = window.isRtcSupported ? '/webrtc' : '/fallback';
+        const webrtc = '/fallback';
         const url = protocol + '://' + location.host + location.pathname + 'server' + webrtc;
         return url;
     }
@@ -109,28 +111,64 @@ class Peer {
         this._filesQueue = [];
         this._busy = false;
         this._chunkTimeout = null;
+        this._onAnswer = null;
     }
 
-    sendJSON(message) {
-        this._send(JSON.stringify(message));
+    sendJSON(message, channel=null) {
+        message = JSON.stringify(message);
+        if (channel)
+            channel.send(message);
+        else
+            this._sendRelayed(message);
     }
 
     sendFiles(files) {
+        var channel = null;
         for (let i = 0; i < files.length; i++) {
+            console.log("Queuing: ", files[i]);
             this._filesQueue.push(files[i]);
         }
-        if (this._busy) return;
-        this._dequeueFile();
+        this._openWebRTCConnection()
+            .then(c => channel = c)
+            .catch(err => console.log("Error opening connection, sending relayed"))
+            .finally(_ => {
+                if (this._busy) return;
+                this._dequeueFile(channel);
+            });
     }
 
-    _dequeueFile() {
+    sendText(text) {
+        const unescaped = btoa(unescape(encodeURIComponent(text)));
+        var channel = null;
+        this._openWebRTCConnection()
+            .then(c => channel = c)
+            .catch(err => console.log("Error opening connection, sending relayed"))
+            .finally(_ => {
+                this.sendJSON({ type: 'text', text: unescaped }, channel);
+            });
+    }
+
+    refresh() {
+    }
+
+    _dequeueFile(channel) {
         if (!this._filesQueue.length) return;
         this._busy = true;
         const file = this._filesQueue.shift();
-        this._sendFile(file);
+        this._sendFile(file, channel);
     }
 
-    _sendFileChunk(chunk, chunkIndex) {
+    _sendRelayed(payload) {
+        var msg = {
+            to: this._peerId,
+            type: 'relay',
+            message: payload,
+        };
+        //console.log("Relay message: " + JSON.stringify(msg));
+        this._server.send(msg);
+    }
+
+    _sendFileChunk(chunk, chunkIndex, channel=null) {
         clearTimeout(this._chunkTimeout);
         //console.log("Sending file chunk, " + chunk.byteLength + " bytes: " + chunk);
         const size = chunk.byteLength;
@@ -145,24 +183,24 @@ class Peer {
         this._chunkTimeout = setTimeout(() => {
             if (this._chunker) this._chunker.retryChunk();
         }, 5000);
-        this._send(JSON.stringify(msg));
+        this.sendJSON(msg, channel);
     }
 
-    _sendFile(file) {
+    _sendFile(file, channel=null) {
         this.sendJSON({
             type: 'header',
             name: file.name,
             mime: file.type,
             size: file.size
-        });
+        }, channel);
         this._chunker = new FileChunker(file,
-            (chunk, chunkIndex) => this._sendFileChunk(chunk, chunkIndex),
-            offset => this._onPartitionEnd(offset));
+            (chunk, chunkIndex) => this._sendFileChunk(chunk, chunkIndex, channel),
+            offset => this._onPartitionEnd(offset, channel));
         this._chunker.nextPartition();
     }
 
-    _onPartitionEnd(offset) {
-        this.sendJSON({ type: 'partition', offset: offset });
+    _onPartitionEnd(offset, channel=null) {
+        this.sendJSON({ type: 'partition', offset: offset }, channel);
     }
 
     _onReceivedPartitionEnd(offset) {
@@ -185,7 +223,7 @@ class Peer {
 
     _onMessage(message) {
         message = JSON.parse(message);
-        console.log('RTC:', message.type);
+        //console.log('RTC:', message.type);
         switch (message.type) {
             case 'header':
                 this._onFileHeader(message);
@@ -215,6 +253,12 @@ class Peer {
                 break;
             case 'text':
                 this._onTextReceived(message);
+                break;
+            case 'offer':
+                this._onWebRTCOffer(message.payload);
+                break;
+            case 'answer':
+                if (this._onAnswer) this._onAnswer(message.payload);
                 break;
         }
     }
@@ -265,147 +309,64 @@ class Peer {
         Events.fire('notify-user', 'File transfer completed.');
     }
 
-    sendText(text) {
-        const unescaped = btoa(unescape(encodeURIComponent(text)));
-        this.sendJSON({ type: 'text', text: unescaped });
-    }
-
     _onTextReceived(message) {
         const escaped = decodeURIComponent(escape(atob(message.text)));
         Events.fire('text-received', { text: escaped, sender: this._peerId });
     }
-}
 
-class RTCPeer extends Peer {
-
-    constructor(serverConnection, peerId) {
-        super(serverConnection, peerId);
-        if (!peerId) return; // we will listen for a caller
-        this._connect(peerId, true);
-    }
-
-    _connect(peerId, isCaller) {
-        if (!this._conn) this._openConnection(peerId, isCaller);
-
-        if (isCaller) {
-            this._openChannel();
-        } else {
-            this._conn.ondatachannel = e => this._onChannelOpened(e);
-        }
-    }
-
-    _openConnection(peerId, isCaller) {
-        this._isCaller = isCaller;
-        this._peerId = peerId;
-        this._conn = new RTCPeerConnection(RTCPeer.config);
-        this._conn.onicecandidate = e => this._onIceCandidate(e);
-        this._conn.onconnectionstatechange = e => this._onConnectionStateChange(e);
-        this._conn.oniceconnectionstatechange = e => this._onIceConnectionStateChange(e);
-    }
-
-    _openChannel() {
-        const channel = this._conn.createDataChannel('data-channel', { 
-            ordered: true,
-            reliable: true // Obsolete. See https://developer.mozilla.org/en-US/docs/Web/API/RTCDataChannel/reliable
+    _onWebRTCOffer(offer) {
+        const conn = new RTCPeerConnection({
+            iceServers: []    // no STUN, no TURN
         });
-        channel.binaryType = 'arraybuffer';
-        channel.onopen = e => this._onChannelOpened(e);
-        this._conn.createOffer().then(d => this._onDescription(d)).catch(e => this._onError(e));
-    }
-
-    _onDescription(description) {
-        // description.sdp = description.sdp.replace('b=AS:30', 'b=AS:1638400');
-        this._conn.setLocalDescription(description)
-            .then(_ => this._sendSignal({ sdp: description }))
-            .catch(e => this._onError(e));
-    }
-
-    _onIceCandidate(event) {
-        if (!event.candidate) return;
-        this._sendSignal({ ice: event.candidate });
-    }
-
-    onServerMessage(message) {
-        if (!this._conn) this._connect(message.sender, false);
-
-        if (message.sdp) {
-            this._conn.setRemoteDescription(new RTCSessionDescription(message.sdp))
-                .then( _ => {
-                    if (message.sdp.type === 'offer') {
-                        return this._conn.createAnswer()
-                            .then(d => this._onDescription(d));
-                    }
-                })
-                .catch(e => this._onError(e));
-        } else if (message.ice) {
-            this._conn.addIceCandidate(new RTCIceCandidate(message.ice));
+        conn.ondatachannel = e => {
+            const channel = e.channel;
+            channel.onmessage = ev => this._onMessage(ev.data);
         }
+        conn.onicecandidate = e => {
+            if (!e.candidate) {
+                const answer = conn.localDescription;
+                this._sendRelayed(JSON.stringify({ type: "answer", payload: answer }));
+            }
+        };
+        conn.setRemoteDescription(offer).then(_ => {
+            conn.createAnswer().then(answer => {
+                conn.setLocalDescription(answer).then(_ => {
+                });
+            });
+        });
     }
 
-    _onChannelOpened(event) {
-        console.log('RTC: channel opened with', this._peerId);
-        const channel = event.channel || event.target;
-        channel.onmessage = e => this._onMessage(e.data);
-        channel.onclose = e => this._onChannelClosed();
-        this._channel = channel;
-    }
-
-    _onChannelClosed() {
-        console.log('RTC: channel closed', this._peerId);
-        if (!this.isCaller) return;
-        this._connect(this._peerId, true); // reopen the channel
-    }
-
-    _onConnectionStateChange(e) {
-        console.log('RTC: state changed:', this._conn.connectionState);
-        switch (this._conn.connectionState) {
-            case 'disconnected':
-                this._onChannelClosed();
-                break;
-            case 'failed':
-                this._conn = null;
-                this._onChannelClosed();
-                break;
+    async _openWebRTCConnection() {
+        if (!window.isRtcSupported || window.isWSRelayEverything) return null;
+        console.log("Opening connection to: ", this._peerId);
+        const conn = new RTCPeerConnection({
+            iceServers: []    // no STUN, no TURN
+        });
+        var channelOpen = false;
+        const channel = conn.createDataChannel('data');
+        channel.onopen = () => channelOpen = true;
+        this._onAnswer = (answer) => {
+            conn.setRemoteDescription(answer).then(_ => {
+            });
+        };
+        conn.onicecandidate = e => {
+            if (!e.candidate) {
+                const offer = conn.localDescription;
+                this._sendRelayed(JSON.stringify({ type: "offer", payload: offer }));
+            }
+        };
+        conn.createOffer().then(offer => {
+            conn.setLocalDescription(offer).then(_ => {
+            });
+        });
+        const start = Date.now();
+        while (true) {
+            if (channelOpen) return channel;
+            if (Date.now()-start > 1000) {
+                throw new Error("Timeout opening WebRTC connection");
+            }
+            await new Promise(resolve => setTimeout(resolve, 50));
         }
-    }
-
-    _onIceConnectionStateChange() {
-        switch (this._conn.iceConnectionState) {
-            case 'failed':
-                console.error('ICE Gathering failed');
-                break;
-            default:
-                console.log('ICE Gathering', this._conn.iceConnectionState);
-        }
-    }
-
-    _onError(error) {
-        console.error(error);
-    }
-
-    _send(message) {
-        if (!this._channel) return this.refresh();
-        this._channel.send(message);
-    }
-
-    _sendSignal(signal) {
-        signal.type = 'signal';
-        signal.to = this._peerId;
-        this._server.send(signal);
-    }
-
-    refresh() {
-        // check if channel is open. otherwise create one
-        if (this._isConnected() || this._isConnecting()) return;
-        this._connect(this._peerId, this._isCaller);
-    }
-
-    _isConnected() {
-        return this._channel && this._channel.readyState === 'open';
-    }
-
-    _isConnecting() {
-        return this._channel && this._channel.readyState === 'connecting';
     }
 }
 
@@ -424,9 +385,7 @@ class PeersManager {
     }
 
     _onMessage(message) {
-        if (!this.peers[message.sender]) {
-            this.peers[message.sender] = new RTCPeer(this._server);
-        }
+        if (!this.peers[message.sender]) return;
         this.peers[message.sender].onServerMessage(message);
     }
 
@@ -436,13 +395,8 @@ class PeersManager {
                 this.peers[peer.id].refresh();
                 return;
             }
-            if (window.isRtcSupported && peer.rtcSupported) {
-                this.peers[peer.id] = new RTCPeer(this._server, peer.id);
-                console.log("Adding RTC peer: " + peer.id);
-            } else {
-                this.peers[peer.id] = new $WSPeer(this._server, peer.id);
-                console.log("Adding WS peer: " + peer.id);
-            }
+            this.peers[peer.id] = new Peer(this._server, peer.id);
+            console.log("Adding WS peer: " + peer.id);
         })
     }
 
@@ -476,30 +430,6 @@ class PeersManager {
         peer._peer.close();
     }
 
-}
-
-class WSPeer {
-    _send(message) {
-        message.to = this._peerId;
-        this._server.send(message);
-    }
-}
-
-class WSPeerExt extends Peer {
-
-    _send(payload) {
-
-        var msg = {
-            to: this._peerId,
-            type: 'relay',
-            message: payload,
-        };
-        //console.log("Relay message: " + JSON.stringify(msg));
-        this._server.send(msg);
-    }
-
-    refresh() {
-    }
 }
 
 class FileChunker {
@@ -606,17 +536,3 @@ class Events {
         return window.addEventListener(type, callback, false);
     }
 }
-
-
-RTCPeer.config = {
-    'sdpSemantics': 'unified-plan',
-    'iceServers': [{
-        urls: 'stun:stun.l.google.com:19302'
-    }]
-}
-
-if (window.isWSRelayEverything)
-    $WSPeer = WSPeerExt;
-else
-    $WSPeer = WSPeer;
-

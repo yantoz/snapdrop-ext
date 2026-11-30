@@ -12,6 +12,8 @@ var urlsToCache = [
 ];
 
 self.addEventListener('install', function(event) {
+  // Activate the new worker immediately so clients pick up the fixed scripts.
+  self.skipWaiting();
   // Perform install steps
   event.waitUntil(
     caches.open(CACHE_NAME)
@@ -44,14 +46,14 @@ self.addEventListener('activate', function(event) {
     caches.keys().then(function(cacheNames) {
       return Promise.all(
         cacheNames.filter(function(cacheName) {
-          // Return true if you want to remove this cache,
-          // but remember that caches are shared across
-          // the whole origin
-          return true
+          // Remove caches from previous versions, keep the current one.
+          return cacheName !== CACHE_NAME;
         }).map(function(cacheName) {
           return caches.delete(cacheName);
         })
       );
+    }).then(function() {
+      return self.clients.claim();
     })
   );
 });

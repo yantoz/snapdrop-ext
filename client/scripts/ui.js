@@ -4,6 +4,10 @@ const isURL = text => /^((https?:\/\/|www)[^\s]+)/g.test(text.toLowerCase());
 window.isDownloadSupported = (typeof document.createElement('a').download !== 'undefined');
 window.isProductionEnvironment = !window.location.host.startsWith('localhost');
 window.iOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
+window.iOS = (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+              (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent))
+             ) && !window.MSStream;
+
 
 // set display name
 Events.on('display-name', e => {
@@ -234,6 +238,16 @@ class ReceiveDialog extends Dialog {
             window.blop.play();
         });
         this._filesQueue = [];
+        this._currentFile = null;
+        this._currentUrl = null;
+
+        // on iOS, use the native share sheet from the Save button
+
+        this.$el.querySelector('#download').addEventListener('click', e => this._onSaveClick(e), true);
+        if (window.iOS) {
+            const $auto = this.$el.querySelector('#autoDownload');
+            if ($auto && $auto.parentElement) $auto.parentElement.hidden = true;
+        }
     }
 
     _nextFile(nextFile) {
@@ -256,13 +270,41 @@ class ReceiveDialog extends Dialog {
         }, 300);
     }
 
+    _onSaveClick(e) {
+        if (!window.iOS || !this._currentFile) return;
+        if (this._shareFile(this._currentFile)) e.preventDefault();
+    }
+
+    _shareFile(file) {
+        if (!navigator.share || !navigator.canShare) return false;
+        let shareFile;
+        try {
+            shareFile = new File([file.blob], file.name, {
+                type: file.mime || 'application/octet-stream'
+            });
+        } catch (err) {
+            return false;
+        }
+        try {
+            if (!navigator.canShare({ files: [shareFile] })) return false;
+        } catch (err) {
+            return false;
+        }
+        navigator.share({ files: [shareFile], title: file.name }).catch(err => {
+            if (err && err.name === 'AbortError') return;
+            Events.fire('notify-user', 'Could not open the share sheet. Tap Save again and choose “Save to Files”.');
+        });
+        return true;
+    }
+
     _displayFileCont(file, url) {
         const $a = this.$el.querySelector('#download');
-        if(this._autoDownload()){
+        // iOS needs a real user gesture for the share sheet
+        if (this._autoDownload() && !window.iOS) {
             $a.click();
             return;
         }
-        if(file.mime.split('/')[0] === 'image'){
+        if (file.mime && file.mime.split('/')[0] === 'image') {
             console.log('the file is image');
             this.$el.querySelector('.preview').style.visibility = 'inherit';
             this.$el.querySelector("#img-preview").src = url;
@@ -278,25 +320,15 @@ class ReceiveDialog extends Dialog {
         const $a = this.$el.querySelector('#download');
         const url = URL.createObjectURL(file.blob);
 
-        if (window.iOS) {
+        if (this._currentUrl) URL.revokeObjectURL(this._currentUrl);
+        this._currentFile = file;
+        this._currentUrl = url;
 
-            // ios safari would try to open blob rather than download it, and for pdf blob it fails with error "WebKitBlobResource error 1"
-            // the workaround is to convert the blob to data url with type application/octet-stream to enforce download
-
-            const reader = new FileReader();
-            const self = this;
-            reader.onload = () => {
-                $a.download = file.name;
-                $a.href = reader.result.replace(/^data:.*;/i, 'data:application/octet-stream;');
-                self._displayFileCont(file, url);
-            };
-            reader.readAsDataURL(file.blob);
-            return;
-        }
+        $a.download = file.name;
+        $a.href = url;
+        $a.removeAttribute('target');
 
         if (window.isDownloadSupported) {
-            $a.download = file.name;
-            $a.href = url;
             this._displayFileCont(file, url);
         }
         else {

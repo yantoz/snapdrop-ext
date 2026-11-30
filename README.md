@@ -40,8 +40,8 @@ With local docker image, simply defining DISABLE_RTC=1 and WS_RELAY=1 environmen
 iOS Safari is always trying to display blobs when it thinks it can, even if download link is specified.
 And the worst part is, it would fail to display a PDF blob, giving message: "The operation couldn't be completed" - "WebKitBlobResource error 1".
 
-To fix this, the blob is converted to data url with type application/octet-stream to prevent iOS Safari from trying to display it and force it to download instead.
- 
+To fix this, the client opens a native share sheet from the Save button so the file can be saved with **Save to Files**.
+
 ---
 
 # Snapdrop 

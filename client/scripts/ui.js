@@ -8,6 +8,12 @@ window.iOS = (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
               (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent))
              ) && !window.MSStream;
 
+// catch audio play error
+const playSound = () => {
+    if (!window.blop) return;
+    const played = window.blop.play();
+    if (played && played.catch) played.catch(() => {});
+};
 
 // set display name
 Events.on('display-name', e => {
@@ -235,7 +241,7 @@ class ReceiveDialog extends Dialog {
         super('receiveDialog');
         Events.on('file-received', e => {
             this._nextFile(e.detail);
-            window.blop.play();
+            playSound();
         });
         this._filesQueue = [];
         this._currentFile = null;
@@ -429,7 +435,7 @@ class ReceiveTextDialog extends Dialog {
             this.$text.textContent = text;
         }
         this.show();
-        window.blop.play();
+        playSound();
     }
 
     async _onCopy() {
@@ -691,5 +697,5 @@ which can be accessed by clicking the lock icon next to the URL.`;
 document.body.onclick = e => { // safari hack to fix audio
     document.body.onclick = null;
     if (!(/.*Version.*Safari.*/.test(navigator.userAgent))) return;
-    blop.play();
+    playSound();
 }
